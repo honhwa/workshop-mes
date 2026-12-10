@@ -1011,17 +1011,14 @@ public class WorkOrderService : IWorkOrderService
         }
         else
         {
-            // 审核或已生效单保存：必须锁价成功
-            var firstAudit = IsPreAuditStatus(order.Status);
+            // 审核锁价 → 已审核(0)。本方法入口已限制仅草稿/已保存可改，此处必为首次审核。
+            // 勿在 SaveChanges 前调用 RecalcStatusAsync：其 LockOrder→Reload
+            // 会把尚未落库的 Status=0 / 审核戳冲回库里的「已保存(5)」，造成
+            // 接口返回成功、单价已锁，但页签「已审核」仍为 0、无法报工。
             await new OperationPricingService(_db).BindAsync(order, dto.QuoteTokens);
-            if (firstAudit)
-            {
-                order.Status = 0;
-                StampFirstAudit(order, currentUserId);
-            }
+            order.Status = 0;
+            StampFirstAudit(order, currentUserId);
         }
-        if (!IsPreAuditStatus(order.Status))
-            await RecalcStatusAsync(order);
         StampUpdated(order, currentUserId);
         await _db.SaveChangesAsync();
         await tx.CommitAsync();
@@ -1248,7 +1245,21 @@ public class WorkOrderService : IWorkOrderService
     {
         await using var ownedTx = _db.Database.CurrentTransaction == null ? await _db.Database.BeginTransactionAsync() : null;
         await OperationPriceListService.LockFactoryAsync(_db,order.FactoryId);
+        // LockOrder 会 Reload：调用方若已改 Status/审核戳但未 SaveChanges，先记下再写回，避免被冲掉
+        var entry = _db.Entry(order);
+        var statusMod = entry.Property(o => o.Status).IsModified;
+        var auditedByMod = entry.Property(o => o.AuditedBy).IsModified;
+        var auditedAtMod = entry.Property(o => o.AuditedAt).IsModified;
+        var reopenedMod = entry.Property(o => o.Reopened).IsModified;
+        var pendingStatus = order.Status;
+        var pendingAuditedBy = order.AuditedBy;
+        var pendingAuditedAt = order.AuditedAt;
+        var pendingReopened = order.Reopened;
         await WechatEventService.LockOrderAsync(_db, order);
+        if (statusMod) order.Status = pendingStatus;
+        if (auditedByMod) order.AuditedBy = pendingAuditedBy;
+        if (auditedAtMod) order.AuditedAt = pendingAuditedAt;
+        if (reopenedMod) order.Reopened = pendingReopened;
         var beforeStatus = order.Status;
         if (order.Status == 3 || order.Status == 6) return;
         // docs/425/435：草稿/待审核不参与报工驱动的状态重算
